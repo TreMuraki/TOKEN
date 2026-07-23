@@ -6,7 +6,7 @@
 //! used (see `Engine`); the compression is identical because both emit the same
 //! `file:line:content` shape.
 
-use crate::core::stream::{exec_capture, exec_capture_stdin, CaptureResult};
+use crate::core::stream::{exec_capture, exec_capture_stdin_bounded, CaptureResult};
 use crate::core::tracking;
 use crate::core::utils::{resolved_command, strip_ansi};
 use crate::core::{args_utils, config};
@@ -307,7 +307,7 @@ fn engine_capture<T: AsRef<str>>(
     }
     cmd.arg("--");
     cmd.args(paths);
-    exec_capture_stdin(&mut cmd).context("search failed")
+    exec_capture_stdin_bounded(&mut cmd).context("search failed")
 }
 
 /// Runs the agent's command verbatim for forms RTK does not group: format/shape
@@ -322,7 +322,7 @@ fn passthrough<T: AsRef<str>>(
     for a in args {
         cmd.arg(a.as_ref());
     }
-    let result = exec_capture_stdin(&mut cmd).context("search failed")?;
+    let result = exec_capture_stdin_bounded(&mut cmd).context("search failed")?;
 
     print!("{}", strip_ansi(&result.stdout));
     if !result.stderr.is_empty() {

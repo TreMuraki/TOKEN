@@ -541,14 +541,18 @@ pub fn exec_capture(cmd: &mut Command) -> Result<CaptureResult> {
     })
 }
 
-/// Like [`exec_capture`] but inherits stdin so a wrapped engine can read a piped stdin.
-pub fn exec_capture_stdin(cmd: &mut Command) -> Result<CaptureResult> {
-    cmd.stdin(Stdio::inherit());
-    let output = cmd.output().context("Failed to execute command")?;
+/// Like [`exec_capture`] but inherits stdin so a wrapped engine can read a
+/// piped stdin, and bounded: reads the child's stdout/stderr line-by-line
+/// through [`run_streaming`]'s existing [`RAW_CAP`] (10 MiB) instead of
+/// `Command::output()`, which buffers the entire child output in memory with
+/// no limit — the cause of unbounded memory growth on commands with very
+/// large output (rtk-ai/rtk#3106).
+pub fn exec_capture_stdin_bounded(cmd: &mut Command) -> Result<CaptureResult> {
+    let result = run_streaming(cmd, StdinMode::Inherit, FilterMode::CaptureOnly)?;
     Ok(CaptureResult {
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        exit_code: status_to_exit_code(output.status),
+        stdout: result.raw_stdout,
+        stderr: result.raw_stderr,
+        exit_code: result.exit_code,
     })
 }
 
