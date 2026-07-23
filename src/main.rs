@@ -12,8 +12,8 @@ use cmds::dotnet::{binlog, dotnet_cmd, dotnet_format_report, dotnet_trx};
 use cmds::git::{diff_cmd, gh_cmd, git, glab_cmd, gt_cmd};
 use cmds::go::{go_cmd, golangci_cmd};
 use cmds::js::{
-    lint_cmd, next_cmd, npm_cmd, playwright_cmd, pnpm_cmd, prettier_cmd, prisma_cmd, tsc_cmd,
-    vitest_cmd,
+    bun_cmd, lint_cmd, next_cmd, npm_cmd, playwright_cmd, pnpm_cmd, prettier_cmd, prisma_cmd,
+    tsc_cmd, vitest_cmd,
 };
 use cmds::jvm::{gradlew_cmd, mvn_cmd};
 use cmds::php::{ecs_cmd, paratest_cmd, pest_cmd, php_cmd, phpstan_cmd, phpunit_cmd, pint_cmd};
@@ -567,6 +567,19 @@ enum Commands {
         args: Vec<String>,
     },
 
+    /// Bun commands with compact output
+    Bun {
+        #[command(subcommand)]
+        command: BunCommands,
+    },
+
+    /// bunx with intelligent routing (tsc, eslint, prisma -> specialized filters)
+    Bunx {
+        /// bunx arguments (command + options)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Curl with auto-JSON detection and schema output
     Curl {
         /// Curl arguments (URL + options)
@@ -1115,6 +1128,37 @@ enum OcCommands {
 }
 
 #[derive(Debug, Subcommand)]
+enum BunCommands {
+    /// Run tests with filtered output (85-90% token reduction)
+    Test {
+        /// Additional bun test arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Install packages (filter progress bars)
+    Install {
+        /// Additional bun install arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Build with compact output
+    Build {
+        /// Additional bun build arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Run script with filtered output
+    Run {
+        /// Script name and arguments
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Passthrough: runs any unsupported bun subcommand directly
+    #[command(external_subcommand)]
+    Other(Vec<OsString>),
+}
+
+#[derive(Debug, Subcommand)]
 enum PrismaCommands {
     /// Generate Prisma Client (strip ASCII art)
     Generate {
@@ -1570,6 +1614,38 @@ where
         let cursor = agent == Some(AgentTarget::Cursor);
         let pi = agent == Some(AgentTarget::Pi);
         uninstall_standard(global, gemini, codex, cursor, pi, ctx)
+    }
+}
+
+fn route_bunx(args: &[String], verbose: u8) -> Result<i32> {
+    if args.is_empty() {
+        anyhow::bail!("bunx requires a command argument");
+    }
+    match args[0].as_str() {
+        "tsc" | "typescript" => tsc_cmd::run(&args[1..], verbose),
+        "eslint" | "biome" => lint_cmd::run(&args[1..], verbose),
+        "jest" => vitest_cmd::run_test(vitest_cmd::TestFramework::Jest, &args[1..], verbose),
+        "vitest" => vitest_cmd::run_test(vitest_cmd::TestFramework::Vitest, &args[1..], verbose),
+        "prisma" => {
+            if args.len() > 1 {
+                let prisma_args: Vec<String> = args[2..].to_vec();
+                match args[1].as_str() {
+                    "generate" => {
+                        prisma_cmd::run(prisma_cmd::PrismaCommand::Generate, &prisma_args, verbose)
+                    }
+                    "db" if args.len() > 2 && args[2] == "push" => {
+                        prisma_cmd::run(prisma_cmd::PrismaCommand::DbPush, &args[3..], verbose)
+                    }
+                    _ => bun_cmd::run_tool(args, verbose),
+                }
+            } else {
+                bun_cmd::run_tool(args, verbose)
+            }
+        }
+        "next" => next_cmd::run(&args[1..], verbose),
+        "prettier" => prettier_cmd::run(&args[1..], verbose),
+        "playwright" => playwright_cmd::run(&args[1..], verbose),
+        _ => bun_cmd::run_tool(args, verbose),
     }
 }
 
@@ -2179,8 +2255,11 @@ fn run_cli() -> Result<i32> {
             0
         }
 
-        Commands::Jest { ref args } | Commands::Vitest { ref args } => {
-            vitest_cmd::run_test(&cli.command, args, cli.verbose)?
+        Commands::Jest { ref args } => {
+            vitest_cmd::run_test(vitest_cmd::TestFramework::Jest, args, cli.verbose)?
+        }
+        Commands::Vitest { ref args } => {
+            vitest_cmd::run_test(vitest_cmd::TestFramework::Vitest, args, cli.verbose)?
         }
 
         Commands::Prisma { command } => match command {
@@ -2250,6 +2329,35 @@ fn run_cli() -> Result<i32> {
         },
 
         Commands::Npm { args } => npm_cmd::run(&args, cli.verbose, cli.skip_env)?,
+
+        Commands::Bun { command } => match command {
+            BunCommands::Test { args } => bun_cmd::test(&args, cli.verbose)?,
+            BunCommands::Install { args } => bun_cmd::install(&args, cli.verbose, cli.skip_env)?,
+            BunCommands::Build { args } => bun_cmd::build(&args, cli.verbose)?,
+            BunCommands::Run { args } => {
+                if args.is_empty() {
+                    anyhow::bail!("bun run requires a script name");
+                }
+                bun_cmd::run(&args[0], &args[1..], cli.verbose, cli.skip_env)?
+            }
+            BunCommands::Other(args) => {
+                if args
+                    .first()
+                    .map(|a| a.to_string_lossy() == "x")
+                    .unwrap_or(false)
+                {
+                    let rest: Vec<String> = args[1..]
+                        .iter()
+                        .map(|a| a.to_string_lossy().into_owned())
+                        .collect();
+                    route_bunx(&rest, cli.verbose)?
+                } else {
+                    bun_cmd::run_passthrough(&args, cli.verbose)?
+                }
+            }
+        },
+
+        Commands::Bunx { args } => route_bunx(&args, cli.verbose)?,
 
         Commands::Curl { args } => curl_cmd::run(&args, cli.verbose)?,
 
@@ -2748,6 +2856,8 @@ fn is_operational_command(cmd: &Commands) -> bool {
             | Commands::Cargo { .. }
             | Commands::Npm { .. }
             | Commands::Npx { .. }
+            | Commands::Bun { .. }
+            | Commands::Bunx { .. }
             | Commands::Curl { .. }
             | Commands::Ruff { .. }
             | Commands::Pytest { .. }
@@ -3131,6 +3241,8 @@ mod tests {
             "cargo",
             "npm",
             "npx",
+            "bun",
+            "bunx",
             "curl",
             "ruff",
             "pytest",
@@ -3601,6 +3713,20 @@ mod tests {
     }
 
     #[test]
+    fn test_bun_test_with_cwd() {
+        let cli = Cli::try_parse_from(["rtk", "bun", "test", "--cwd", "packages/api"]).unwrap();
+        match cli.command {
+            Commands::Bun { command } => match command {
+                BunCommands::Test { args } => {
+                    assert_eq!(args, vec!["--cwd", "packages/api"]);
+                }
+                _ => panic!("Expected BunCommands::Test"),
+            },
+            _ => panic!("Expected Commands::Bun"),
+        }
+    }
+
+    #[test]
     fn test_init_uninstall_agent_pi_parses() {
         let cli = Cli::try_parse_from(["rtk", "init", "--uninstall", "--agent", "pi", "--global"])
             .unwrap();
@@ -3616,6 +3742,31 @@ mod tests {
                 assert!(global);
             }
             _ => panic!("Expected Init command"),
+        }
+    }
+
+    #[test]
+    fn test_bun_run_script() {
+        let cli = Cli::try_parse_from(["rtk", "bun", "run", "dev"]).unwrap();
+        match cli.command {
+            Commands::Bun { command } => match command {
+                BunCommands::Run { args } => {
+                    assert_eq!(args, vec!["dev"]);
+                }
+                _ => panic!("Expected BunCommands::Run"),
+            },
+            _ => panic!("Expected Commands::Bun"),
+        }
+    }
+
+    #[test]
+    fn test_bunx_routing() {
+        let cli = Cli::try_parse_from(["rtk", "bunx", "eslint", "."]).unwrap();
+        match cli.command {
+            Commands::Bunx { args } => {
+                assert_eq!(args, vec!["eslint", "."]);
+            }
+            _ => panic!("Expected Commands::Bunx"),
         }
     }
 }
