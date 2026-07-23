@@ -833,6 +833,16 @@ fn rewrite_segment_inner(
         return Some(format!("{}{}", env_prefix, rewritten));
     }
 
+    // #2726: GNU `timeout` wrapper — strip the `timeout [opts] DURATION` prefix,
+    // rewrite the inner command, then re-prepend the prefix verbatim. Mirrors the
+    // strip-recurse-reprepend contract used for env prefixes and transparent
+    // wrappers above. Only leading option/duration tokens are stripped, so the
+    // inner command (which may contain quotes) stays byte-identical.
+    if let Some((timeout_prefix, inner)) = strip_timeout_prefix(trimmed) {
+        let rewritten = rewrite_segment_inner(inner, excluded, transparent_prefixes, depth + 1)?;
+        return Some(format!("{}{}", timeout_prefix, rewritten));
+    }
+
     for &prefix in BUILTIN_TRANSPARENT_PREFIXES {
         if let Some(rest) = strip_word_prefix(trimmed, prefix) {
             if rest.is_empty() {
@@ -987,6 +997,109 @@ fn strip_word_prefix<'a>(cmd: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+/// Strip a leading GNU `timeout` prefix, returning the verbatim prefix and the
+/// inner command. Returns `None` when `cmd` is not a `timeout` invocation or
+/// when no inner command follows the duration.
+///
+/// GNU timeout syntax: `timeout [-k DUR] [-s SIG] [--preserve-status] [--foreground] DURATION CMD…`
+/// Only leading option/duration tokens are consumed; the inner command slice is
+/// byte-identical to the input so it can be rewritten and the prefix
+/// re-prepended verbatim. See issue #2726.
+fn strip_timeout_prefix(cmd: &str) -> Option<(&str, &str)> {
+    // Word-boundary match on the literal command name.
+    let rest = cmd.strip_prefix("timeout")?;
+    if !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+
+    // Walk tokens by byte offset, keeping the prefix slice verbatim. All token
+    // boundaries landed on here are ASCII whitespace, so the offsets are valid
+    // char boundaries even when the inner command contains non-ASCII bytes.
+    let bytes = cmd.as_bytes();
+    let mut pos = "timeout".len();
+
+    loop {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            return None; // no duration / inner command
+        }
+
+        let token_start = pos;
+        while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let token = &cmd[token_start..pos];
+
+        // Options that consume a separate value token: -k, --kill-after, -s, --signal.
+        if matches!(token, "-k" | "--kill-after" | "-s" | "--signal") {
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                return None; // option missing its value
+            }
+            while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            continue;
+        }
+
+        // Other flags (--opt=value, --preserve-status, --foreground, -v, …).
+        if token.starts_with('-') {
+            continue;
+        }
+
+        // First non-option token is the duration. Validate before consuming.
+        if !is_timeout_duration(token) {
+            return None;
+        }
+
+        // Inner command starts after the duration (and its trailing whitespace).
+        let mut inner_start = pos;
+        while inner_start < bytes.len() && bytes[inner_start].is_ascii_whitespace() {
+            inner_start += 1;
+        }
+        if inner_start >= bytes.len() {
+            return None; // `timeout 300` with no command
+        }
+        return Some((&cmd[..inner_start], &cmd[inner_start..]));
+    }
+}
+
+/// Validate a GNU timeout duration token: `N[.N][s|m|h|d]` (e.g. `300`, `5m`, `1.5h`).
+fn is_timeout_duration(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    let mut seen_int = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        seen_int = true;
+        i += 1;
+    }
+    if !seen_int {
+        return false;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        let mut seen_frac = false;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            seen_frac = true;
+            i += 1;
+        }
+        if !seen_frac {
+            return false;
+        }
+    }
+    if i < bytes.len() {
+        match bytes[i] {
+            b's' | b'm' | b'h' | b'd' => i += 1,
+            _ => return false,
+        }
+    }
+    i == bytes.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::report::RtkStatus;
@@ -994,6 +1107,121 @@ mod tests {
 
     fn rewrite_command_no_prefixes(cmd: &str, excluded: &[String]) -> Option<String> {
         super::rewrite_command(cmd, excluded, &[])
+    }
+
+    /// #2726: `timeout [opts] DURATION` prefix must be stripped, the inner
+    /// command rewritten, and the prefix re-prepended verbatim.
+    mod timeout_prefix {
+        use super::rewrite_command_no_prefixes;
+
+        #[test]
+        fn test_timeout_plain_duration() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout 10 git diff", &[]),
+                Some("timeout 10 rtk git diff".into())
+            );
+        }
+
+        #[test]
+        fn test_timeout_duration_with_unit() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout 5m grep -rn foo .", &[]),
+                Some("timeout 5m rtk grep -rn foo .".into())
+            );
+        }
+
+        #[test]
+        fn test_timeout_decimal_duration() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout 1.5h go test ./...", &[]),
+                Some("timeout 1.5h rtk go test ./...".into())
+            );
+        }
+
+        #[test]
+        fn test_timeout_signal_option_with_value() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout -s KILL 300 git status", &[]),
+                Some("timeout -s KILL 300 rtk git status".into())
+            );
+        }
+
+        #[test]
+        fn test_timeout_kill_after_option_with_value() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout -k 10 300 ls -la", &[]),
+                Some("timeout -k 10 300 rtk ls -la".into())
+            );
+        }
+
+        #[test]
+        fn test_timeout_long_flag_with_value() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout --signal TERM 10 git diff", &[]),
+                Some("timeout --signal TERM 10 rtk git diff".into())
+            );
+        }
+
+        #[test]
+        fn test_timeout_preserve_status_flag() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout --preserve-status 10 cat -n file.go", &[]),
+                Some("timeout --preserve-status 10 rtk read -n file.go".into())
+            );
+        }
+
+        #[test]
+        fn test_timeout_inner_command_kept_verbatim() {
+            // Quoted args must survive byte-identical inside the inner command.
+            let rewritten =
+                rewrite_command_no_prefixes("timeout 90 grep -n 'foo bar baz' src", &[])
+                    .expect("timeout-wrapped grep should rewrite");
+            assert!(
+                rewritten.starts_with("timeout 90 rtk grep -n "),
+                "prefix not verbatim: {rewritten}"
+            );
+            assert!(
+                rewritten.contains("'foo bar baz'"),
+                "quoted arg corrupted: {rewritten}"
+            );
+        }
+
+        #[test]
+        fn test_timeout_no_inner_command_passthrough() {
+            assert_eq!(rewrite_command_no_prefixes("timeout 300", &[]), None);
+        }
+
+        #[test]
+        fn test_timeout_word_boundary_not_confused() {
+            // `timeoutx` is a different command — must not be treated as `timeout`.
+            assert_eq!(rewrite_command_no_prefixes("timeoutx git diff", &[]), None);
+        }
+
+        #[test]
+        fn test_timeout_invalid_duration_passthrough() {
+            // A non-option token that isn't a valid duration means this isn't a
+            // recognizable `timeout` invocation — leave it alone.
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout abc git diff", &[]),
+                None
+            );
+        }
+
+        #[test]
+        fn test_timeout_compound_command() {
+            assert_eq!(
+                rewrite_command_no_prefixes("timeout 10 git diff && ls", &[]),
+                Some("timeout 10 rtk git diff && rtk ls".into())
+            );
+        }
+
+        #[test]
+        fn test_non_timeout_command_unaffected() {
+            assert_eq!(
+                rewrite_command_no_prefixes("git diff", &[]),
+                Some("rtk git diff".into())
+            );
+        }
     }
 
     #[test]
