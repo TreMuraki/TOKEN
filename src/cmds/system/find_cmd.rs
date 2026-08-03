@@ -76,6 +76,18 @@ fn has_unsupported_find_flags(args: &[String]) -> bool {
         .any(|a| UNSUPPORTED_FIND_FLAGS.contains(&a.as_str()))
 }
 
+fn find_walk_builder(path: &Path, search_hidden: bool) -> WalkBuilder {
+    let mut builder = WalkBuilder::new(path);
+    builder
+        .hidden(!search_hidden) // skip hidden files/dirs unless pattern targets dotfiles
+        // Dotfiles such as `.env` are commonly ignored. Native `find` still returns
+        // them, so a dotfile-targeted search must not silently apply git exclusions.
+        .git_ignore(!search_hidden)
+        .git_global(!search_hidden)
+        .git_exclude(!search_hidden);
+    builder
+}
+
 /// Parse arguments from raw args vec, supporting both native find and RTK syntax.
 ///
 /// Native find syntax: `find . -name "*.rs" -type f -maxdepth 3`
@@ -215,12 +227,7 @@ pub fn run(
     // entries; otherwise skip them to keep results tidy (#1101).
     let search_hidden = effective_pattern.starts_with('.');
 
-    let mut builder = WalkBuilder::new(path);
-    builder
-        .hidden(!search_hidden) // skip hidden files/dirs unless pattern targets dotfiles
-        .git_ignore(true) // respect .gitignore
-        .git_global(true)
-        .git_exclude(true);
+    let mut builder = find_walk_builder(Path::new(path), search_hidden);
     if let Some(depth) = max_depth {
         builder.max_depth(Some(depth));
     }
@@ -387,6 +394,8 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::TempDir;
 
     /// Convert string slices to Vec<String> for test convenience.
     fn args(values: &[&str]) -> Vec<String> {
@@ -571,6 +580,31 @@ mod tests {
         // .gitignore exists at the repo root — must be found when using a dotfile pattern
         let result = run(".gitignore", ".", 50, Some(1), "f", false, 0);
         assert!(result.is_ok(), "run with dotfile pattern should not error");
+    }
+
+    #[test]
+    fn find_dotfile_pattern_includes_gitignored_files() {
+        let temp = TempDir::new().unwrap();
+        fs::write(temp.path().join(".gitignore"), ".env\n").unwrap();
+        fs::write(temp.path().join(".env"), "SECRET=test-only\n").unwrap();
+
+        let contains_env = |search_hidden| {
+            find_walk_builder(temp.path(), search_hidden)
+                .build()
+                .filter_map(Result::ok)
+                .any(|entry| {
+                    entry.path().file_name().and_then(|name| name.to_str()) == Some(".env")
+                })
+        };
+
+        assert!(
+            contains_env(true),
+            "dotfile search must include files excluded by .gitignore"
+        );
+        assert!(
+            !contains_env(false),
+            "ordinary search must continue to respect .gitignore"
+        );
     }
 
     #[test]
