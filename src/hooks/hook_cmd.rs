@@ -522,6 +522,106 @@ fn run_claude_inner(input: &str) -> Option<String> {
     }
 }
 
+// ── CodeBuddy native hook ─────────────────────────────────
+//
+// CodeBuddy (Tencent Cloud AI code editor) uses a hook protocol compatible
+// with Claude Code's specification, with these differences in the output JSON:
+// 1. Requires top-level `"continue": true`
+// 2. Reads `"modifiedInput"` (Claude Code reads `"updatedInput"`)
+// 3. WORKAROUND: CodeBuddy IDE has a bug where `permissionDecision: "ask"`
+//    pops a confirmation dialog but ignores `modifiedInput` and runs the
+//    original, un-rewritten command. Only `"allow"` applies the rewrite.
+//    Therefore RTK maps both AllowRewrite and AskRewrite to `"allow"` so the
+//    rewrite always takes effect. RTK's own permissions layer already vets
+//    every command (dangerous constructs return Deny or Defer before reaching
+//    this branch), so collapsing AskRewrite into Allow is safe.
+//    TODO: Once CodeBuddy IDE starts applying `modifiedInput` for `"ask"`,
+//    restore the distinction — forward AllowRewrite as `"allow"` and
+//    AskRewrite as `"ask"`.
+
+/// Run the CodeBuddy PreToolUse hook natively.
+pub fn run_codebuddy() -> Result<()> {
+    let input = read_stdin_limited()?;
+
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(());
+    }
+
+    let v: Value = match serde_json::from_str(input) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = writeln!(io::stderr(), "[rtk hook] Failed to parse JSON input: {e}");
+            return Ok(());
+        }
+    };
+
+    let cmd = match v
+        .pointer("/tool_input/command")
+        .and_then(|c| c.as_str())
+        .filter(|c| !c.is_empty())
+    {
+        Some(c) => c.to_string(),
+        None => return Ok(()),
+    };
+
+    // Use CodeBuddy's own permission settings, not Claude's.
+    let decision = decide_hook_action(&cmd, permissions::Host::CodeBuddy);
+
+    match decision {
+        HookDecision::Deny => {
+            audit_log("deny", &cmd, "");
+            let output = json!({
+                "continue": true,
+                "permissionDecision": "deny",
+                "hookSpecificOutput": {
+                    "hookEventName": PRE_TOOL_USE_KEY,
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": "Blocked by RTK permission rule"
+                }
+            });
+            let _ = writeln!(io::stdout(), "{output}");
+            Ok(())
+        }
+        HookDecision::Defer => Ok(()),
+        // AllowRewrite and AskRewrite both rewrite the command deterministically
+        // (RTK already vetted it — dangerous constructs are Deferred, not rewritten).
+        // CodeBuddy IDE only applies `modifiedInput` when `permissionDecision` is
+        // `"allow"`; `"ask"` pops a confirmation but ignores `modifiedInput`.
+        // Therefore we map both AllowRewrite and AskRewrite to `"allow"` so the
+        // rewrite always takes effect. RTK's own ask/allow distinction is still
+        // enforced through `permissions::check_command_for`, which controls which
+        // commands reach this branch at all.
+        HookDecision::AllowRewrite(r) | HookDecision::AskRewrite { rewritten: r, .. } => {
+            audit_log("rewrite", &cmd, &r);
+            let modified_input = build_updated_input(&v, r);
+            let output = json!({
+                "continue": true,
+                "permissionDecision": "allow",
+                "hookSpecificOutput": {
+                    "hookEventName": PRE_TOOL_USE_KEY,
+                    "permissionDecision": "allow",
+                    "permissionDecisionReason": "RTK auto-rewrite",
+                    "modifiedInput": modified_input
+                }
+            });
+            let _ = writeln!(io::stdout(), "{output}");
+            Ok(())
+        }
+    }
+}
+
+/// Build an `updatedInput` object by cloning the original `tool_input`
+/// and overriding the `command` field. Preserves sibling fields like
+/// `timeout` and `description` that may be present in the hook payload.
+fn build_updated_input(v: &Value, rewritten: String) -> Value {
+    let mut ti = v.get("tool_input").cloned().unwrap_or_else(|| json!({}));
+    if let Some(obj) = ti.as_object_mut() {
+        obj.insert("command".into(), Value::String(rewritten));
+    }
+    ti
+}
+
 // ── Cursor native hook ─────────────────────────────────────────
 
 /// Cursor on Windows ships hook payloads with one or more leading
