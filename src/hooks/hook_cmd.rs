@@ -492,10 +492,16 @@ fn run_claude_inner(input: &str) -> Option<String> {
 // with Claude Code's specification, with these differences in the output JSON:
 // 1. Requires top-level `"continue": true`
 // 2. Reads `"modifiedInput"` (Claude Code reads `"updatedInput"`)
-// 3. IDE only applies `modifiedInput` when `permissionDecision` is `"allow"`
-//    (`"ask"` pops a confirmation but ignores the modified input). Therefore
-//    RTK maps both AllowRewrite and AskRewrite to `"allow"` so the rewrite
-//    always takes effect.
+// 3. WORKAROUND: CodeBuddy IDE has a bug where `permissionDecision: "ask"`
+//    pops a confirmation dialog but ignores `modifiedInput` and runs the
+//    original, un-rewritten command. Only `"allow"` applies the rewrite.
+//    Therefore RTK maps both AllowRewrite and AskRewrite to `"allow"` so the
+//    rewrite always takes effect. RTK's own permissions layer already vets
+//    every command (dangerous constructs return Deny or Defer before reaching
+//    this branch), so collapsing AskRewrite into Allow is safe.
+//    TODO: Once CodeBuddy IDE starts applying `modifiedInput` for `"ask"`,
+//    restore the distinction — forward AllowRewrite as `"allow"` and
+//    AskRewrite as `"ask"`.
 
 /// Run the CodeBuddy PreToolUse hook natively.
 pub fn run_codebuddy() -> Result<()> {

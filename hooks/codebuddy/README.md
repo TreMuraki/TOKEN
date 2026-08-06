@@ -54,10 +54,20 @@ CodeBuddy's PreToolUse protocol differs from Claude Code's in three ways:
 3. Reads `"modifiedInput"` (Claude Code reads `"updatedInput"`)
 
 The hook emits only `modifiedInput` (not Claude Code's `updatedInput`) and
-maps both AllowRewrite and AskRewrite to `"allow"`. This is because CodeBuddy
-IDE ignores `modifiedInput` when `permissionDecision` is `"ask"` — it pops a
-confirmation but executes the original command. To ensure rewrites always take
-effect, RTK collapses the ask/allow distinction for CodeBuddy.
+maps both AllowRewrite and AskRewrite to `"allow"`.
+
+**Why AskRewrite is collapsed to `"allow"`:** This is a workaround for a
+CodeBuddy IDE bug — when `permissionDecision` is `"ask"`, CodeBuddy pops a
+confirmation dialog but ignores `modifiedInput` and runs the original,
+un-rewritten command. Because RTK has already vetted the command through its
+own permissions layer (dangerous constructs return `Deny` or `Defer` rather
+than reaching the rewrite branch), collapsing AskRewrite into Allow is safe
+and ensures the rewrite always takes effect.
+
+**When to restore the ask/allow distinction:** Once CodeBuddy IDE starts
+applying `modifiedInput` for `"ask"` decisions, revert this mapping — forward
+`AllowRewrite` as `"allow"` and `AskRewrite` as `"ask"`, matching the
+intended permission semantics.
 
 ## Protocol stability
 
