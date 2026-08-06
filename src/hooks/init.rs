@@ -593,7 +593,11 @@ fn remove_matching_hooks_from_json(root: &mut serde_json::Value, hook_command: &
             for hook in hooks_array {
                 if let Some(command) = hook.get("command").and_then(|c| c.as_str()) {
                     // Match legacy script path, exact hook command, or (Claude path
-                    // only) absolute-path variants of `rtk hook claude`.
+                    // only) absolute-path variants of `rtk hook claude`. The
+                    // absolute-path branch is gated on `hook_command ==
+                    // CLAUDE_HOOK_COMMAND`, so non-Claude agents (e.g. CodeBuddy,
+                    // which passes `rtk hook codebuddy`) match only their own exact
+                    // command and never inherit Claude's path-resolution logic.
                     if command.contains(REWRITE_HOOK_FILE)
                         || command == hook_command
                         || (hook_command == CLAUDE_HOOK_COMMAND

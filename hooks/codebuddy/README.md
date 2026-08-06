@@ -53,8 +53,11 @@ CodeBuddy's PreToolUse protocol differs from Claude Code's in three ways:
 2. Requires `"permissionDecision": "allow"` for rewrites to apply
 3. Reads `"modifiedInput"` (Claude Code reads `"updatedInput"`)
 
-The hook emits BOTH `updatedInput` and `modifiedInput` so the same output
-works with both agents. `permissionDecision` is `"allow"` or `"deny"`.
+The hook emits only `modifiedInput` (not Claude Code's `updatedInput`) and
+maps both AllowRewrite and AskRewrite to `"allow"`. This is because CodeBuddy
+IDE ignores `modifiedInput` when `permissionDecision` is `"ask"` — it pops a
+confirmation but executes the original command. To ensure rewrites always take
+effect, RTK collapses the ask/allow distinction for CodeBuddy.
 
 ## Protocol stability
 

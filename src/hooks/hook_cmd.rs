@@ -489,14 +489,13 @@ fn run_claude_inner(input: &str) -> Option<String> {
 // ── CodeBuddy native hook ─────────────────────────────────
 //
 // CodeBuddy (Tencent Cloud AI code editor) uses a hook protocol compatible
-// with Claude Code's specification, with three differences in the output JSON:
+// with Claude Code's specification, with these differences in the output JSON:
 // 1. Requires top-level `"continue": true`
-// 2. Requires `"permissionDecision": "allow"` for rewrites to apply
-// 3. Reads `"modifiedInput"` (Claude Code reads `"updatedInput"`)
-//
-// We emit BOTH `updatedInput` and `modifiedInput` so the same hook output
-// works with Claude Code and CodeBuddy, and set `permissionDecision: "allow"`
-// at both top level and inside `hookSpecificOutput`.
+// 2. Reads `"modifiedInput"` (Claude Code reads `"updatedInput"`)
+// 3. IDE only applies `modifiedInput` when `permissionDecision` is `"allow"`
+//    (`"ask"` pops a confirmation but ignores the modified input). Therefore
+//    RTK maps both AllowRewrite and AskRewrite to `"allow"` so the rewrite
+//    always takes effect.
 
 /// Run the CodeBuddy PreToolUse hook natively.
 pub fn run_codebuddy() -> Result<()> {
@@ -543,13 +542,17 @@ pub fn run_codebuddy() -> Result<()> {
             Ok(())
         }
         HookDecision::Defer => Ok(()),
-        // Both AllowRewrite and AskRewrite rewrite the command deterministically
+        // AllowRewrite and AskRewrite both rewrite the command deterministically
         // (RTK already vetted it — dangerous constructs are Deferred, not rewritten).
-        // CodeBuddy requires `permissionDecision: "allow"` for the rewrite to apply,
-        // so both branches set it (no ask mode under CodeBuddy).
+        // CodeBuddy IDE only applies `modifiedInput` when `permissionDecision` is
+        // `"allow"`; `"ask"` pops a confirmation but ignores `modifiedInput`.
+        // Therefore we map both AllowRewrite and AskRewrite to `"allow"` so the
+        // rewrite always takes effect. RTK's own ask/allow distinction is still
+        // enforced through `permissions::check_command_for`, which controls which
+        // commands reach this branch at all.
         HookDecision::AllowRewrite(r) | HookDecision::AskRewrite { rewritten: r, .. } => {
             audit_log("rewrite", &cmd, &r);
-            let updated_input = build_updated_input(&v, r);
+            let modified_input = build_updated_input(&v, r);
             let output = json!({
                 "continue": true,
                 "permissionDecision": "allow",
@@ -557,8 +560,7 @@ pub fn run_codebuddy() -> Result<()> {
                     "hookEventName": PRE_TOOL_USE_KEY,
                     "permissionDecision": "allow",
                     "permissionDecisionReason": "RTK auto-rewrite",
-                    "updatedInput": updated_input.clone(),
-                    "modifiedInput": updated_input
+                    "modifiedInput": modified_input
                 }
             });
             let _ = writeln!(io::stdout(), "{output}");
