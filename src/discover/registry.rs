@@ -63,8 +63,11 @@ static COMPILED: LazyLock<Vec<Regex>> = LazyLock::new(|| {
 static ENV_PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     let double_quoted = r#""(?:[^"\\]|\\.)*""#;
     let single_quoted = r#"'(?:[^'\\]|\\.)*'"#;
-    let unquoted = r#"[^\s]*"#;
-    let env_value = format!("(?:{}|{}|{})", double_quoted, single_quoted, unquoted);
+    // Quotes must be handled by the complete quoted alternatives above.
+    // Otherwise regex backtracking can reinterpret a quoted assignment as a
+    // partial unquoted value and expose literal data as a command (#3262).
+    let unquoted = r#"[^\s'"]+"#;
+    let env_value = format!("(?:{}|{}|{})*", double_quoted, single_quoted, unquoted);
     let env_assign = format!(r#"[A-Z_][A-Z0-9_]*={}"#, env_value);
     Regex::new(&format!(r#"^(?:sudo\s+|env\s+|{}\s+)+"#, env_assign)).unwrap()
 });
@@ -1361,9 +1364,14 @@ fn rewrite_segment_inner(
         return Some(trimmed.to_string());
     }
 
+    // head/tail short-circuit (flag reordering for `rtk read`) must still honor
+    // exclude_commands — otherwise `head`/`tail` exclusions are silently ignored (#3371).
     if context == RewriteContext::Normal
         && (cmd_part.starts_with("head -") || cmd_part.starts_with("tail "))
     {
+        if is_excluded(cmd_part, excluded) {
+            return None;
+        }
         return rewrite_line_range(cmd_part).map(|r| format!("{}{}", r, redirect_suffix));
     }
 
@@ -2810,6 +2818,14 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes(r#"FOO="he said \"hello\"" git status"#, &[]),
             Some(r#"FOO="he said \"hello\"" rtk git status"#.into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_env_concatenated_quoted_and_unquoted_value() {
+        assert_eq!(
+            rewrite_command_no_prefixes("FOO='bar baz'qux git status", &[]),
+            Some("FOO='bar baz'qux rtk git status".into())
         );
     }
 
@@ -4547,6 +4563,33 @@ mod tests {
     }
 
     #[test]
+    fn test_rewrite_compound_preserves_quoted_assignment_data() {
+        let command = r#"D='# shellcheck disable=SC2034  # comment'; for f in hooks/*.sh; do sed -i '' -e "s|^TS_BACKUP=|${D}\nTS_BACKUP=|" "$f"; done"#;
+
+        assert_eq!(rewrite_command_no_prefixes(command, &[]), None);
+    }
+
+    #[test]
+    fn test_rewrite_compound_only_rewrites_commands_outside_assignment_quotes() {
+        let command = "D='# shellcheck | git status; $(whoami)' ; cargo test";
+
+        assert_eq!(
+            rewrite_command_no_prefixes(command, &[]),
+            Some("D='# shellcheck | git status; $(whoami)'; rtk cargo test".into())
+        );
+    }
+
+    #[test]
+    fn test_rewrite_compound_preserves_double_quoted_assignment_data() {
+        let command = r#"D="run shellcheck later"; git status"#;
+
+        assert_eq!(
+            rewrite_command_no_prefixes(command, &[]),
+            Some(r#"D="run shellcheck later"; rtk git status"#.into())
+        );
+    }
+
+    #[test]
     fn test_rewrite_compound_pipe_raw_filter() {
         // Producers stay raw; only a pipeline-safe final stage is rewritten.
         assert_eq!(
@@ -4650,6 +4693,46 @@ mod tests {
         assert_eq!(
             rewrite_command_no_prefixes("curl https://api.example.com/health", &excluded),
             None
+        );
+    }
+
+    #[test]
+    fn test_exclude_head_and_tail_short_circuit() {
+        // #3371: head/tail take a rewrite_line_range short-circuit that used to
+        // skip exclude_commands, while cat (classify path) honored them.
+        let excluded = vec!["cat".to_string(), "head".to_string(), "tail".to_string()];
+        assert_eq!(
+            rewrite_command_no_prefixes("cat x.txt", &excluded),
+            None,
+            "cat exclusion must still be honored"
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("head -50 big.log", &excluded),
+            None,
+            "head exclusion must suppress rewrite_line_range"
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("tail -100 app.log", &excluded),
+            None,
+            "tail -N exclusion must suppress rewrite"
+        );
+        assert_eq!(
+            rewrite_command_no_prefixes("tail -n 100 app.log", &excluded),
+            None,
+            "tail -n N exclusion must suppress rewrite"
+        );
+        // Unrelated commands keep rewriting.
+        assert_eq!(
+            rewrite_command_no_prefixes("git status", &excluded),
+            Some("rtk git status".into())
+        );
+    }
+
+    #[test]
+    fn test_head_rewrites_when_not_excluded() {
+        assert_eq!(
+            rewrite_command_no_prefixes("head -50 big.log", &[]),
+            Some("rtk read big.log --max-lines 50".into())
         );
     }
 
