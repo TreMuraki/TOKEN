@@ -30,11 +30,37 @@ pub fn print_with_hint(
     emit_guarded(filtered, hint.as_deref(), guard_raw)
 }
 
+fn select_filtered_output(
+    tool_name: &str,
+    filtered: &str,
+    hint: Option<&str>,
+    raw: &str,
+    exit_code: i32,
+    preserve_filtered_failure_output: bool,
+) -> String {
+    let filtered =
+        if preserve_filtered_failure_output && exit_code != 0 && filtered.trim().is_empty() {
+            format!("{}: failed (exit {})", tool_name, exit_code)
+        } else {
+            filtered.to_string()
+        };
+    let body = match hint {
+        Some(h) => format!("{}\n{}", filtered, h),
+        None => filtered,
+    };
+    if preserve_filtered_failure_output && exit_code != 0 {
+        body
+    } else {
+        crate::core::guard::never_worse(raw, &body).to_string()
+    }
+}
+
 #[derive(Default)]
 pub struct RunOptions<'a> {
     pub tee_label: Option<&'a str>,
     pub filter_stdout_only: bool,
     pub skip_filter_on_failure: bool,
+    pub preserve_filtered_failure_output: bool,
     pub no_trailing_newline: bool,
     /// Forward rtk's own stdin to the child process. Needed for commands that
     /// can read from a pipe (e.g. `cat file | rtk wc`); without it the child
@@ -64,6 +90,11 @@ impl<'a> RunOptions<'a> {
 
     pub fn early_exit_on_failure(mut self) -> Self {
         self.skip_filter_on_failure = true;
+        self
+    }
+
+    pub fn preserve_filtered_failure_output(mut self) -> Self {
+        self.preserve_filtered_failure_output = true;
         self
     }
 
@@ -136,9 +167,34 @@ where
     };
 
     let shown = if let Some(label) = opts.tee_label {
-        print_with_hint(&filtered, raw, raw_for_tracking, label, exit_code)
+        if opts.preserve_filtered_failure_output && exit_code != 0 {
+            let hint = crate::core::tee::tee_and_hint(raw, label, exit_code);
+            let shown = select_filtered_output(
+                tool_name,
+                &filtered,
+                hint.as_deref(),
+                raw_for_tracking,
+                exit_code,
+                true,
+            );
+            if opts.no_trailing_newline {
+                print!("{}", shown);
+            } else {
+                println!("{}", shown);
+            }
+            shown
+        } else {
+            print_with_hint(&filtered, raw, raw_for_tracking, label, exit_code)
+        }
     } else {
-        let guarded = crate::core::guard::never_worse(raw_for_tracking, &filtered).to_string();
+        let guarded = select_filtered_output(
+            tool_name,
+            &filtered,
+            None,
+            raw_for_tracking,
+            exit_code,
+            opts.preserve_filtered_failure_output,
+        );
         if opts.no_trailing_newline {
             print!("{}", guarded);
         } else {
@@ -283,4 +339,80 @@ pub fn run_streamed(
         RunMode::Streamed(filter),
         opts,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_filtered_output;
+
+    #[test]
+    fn default_selection_keeps_never_worse_behavior() {
+        assert_eq!(
+            select_filtered_output("tool", "structured failure", None, "x", 1, false),
+            "x"
+        );
+    }
+
+    #[test]
+    fn success_with_opt_in_still_uses_guard() {
+        assert_eq!(
+            select_filtered_output("tool", "long success", None, "x", 0, true),
+            "x"
+        );
+    }
+
+    #[test]
+    fn empty_nonzero_raw_keeps_failure_summary() {
+        assert_eq!(
+            select_filtered_output("cmake", "cmake: failed (exit 2)", None, "", 2, true),
+            "cmake: failed (exit 2)"
+        );
+    }
+
+    #[test]
+    fn larger_structured_failure_is_authoritative_on_nonzero() {
+        let structured = "FIRST_ERROR\n  code: C2065\n  message: undeclared";
+        assert_eq!(
+            select_filtered_output("msbuild", structured, None, "x", 1, true),
+            structured
+        );
+    }
+
+    #[test]
+    fn empty_filter_synthesizes_failure_summary() {
+        assert_eq!(
+            select_filtered_output("ninja", "", None, "", 1, true),
+            "ninja: failed (exit 1)"
+        );
+    }
+
+    #[test]
+    fn tee_hint_cannot_erase_failure_summary() {
+        let shown = select_filtered_output(
+            "make",
+            "make: failed (exit 2)",
+            Some("see raw"),
+            "",
+            2,
+            true,
+        );
+        assert!(shown.starts_with("make: failed (exit 2)"));
+        assert!(shown.contains("see raw"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn native_nonzero_exit_code_is_preserved() {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "exit", "7"]);
+        let code = super::run_filtered_with_exit(
+            cmd,
+            "test",
+            "",
+            |_, exit| format!("test: failed (exit {})", exit),
+            super::RunOptions::default().preserve_filtered_failure_output(),
+        )
+        .unwrap();
+        assert_eq!(code, 7);
+    }
 }
