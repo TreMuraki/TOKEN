@@ -116,6 +116,9 @@ enum Commands {
         /// Show line numbers
         #[arg(short = 'n', long)]
         line_numbers: bool,
+        /// Show all non-printing characters (passthrough to native cat)
+        #[arg(short = 'A', long, conflicts_with_all = ["level", "max_lines", "tail_lines"])]
+        show_all: bool,
     },
 
     /// Generate 2-line technical summary (heuristic-based)
@@ -1618,7 +1621,18 @@ fn run_cli() -> Result<i32> {
             max_lines,
             tail_lines,
             line_numbers,
+            show_all,
         } => {
+            if show_all {
+                // `-vet` is the portable equivalent of GNU cat's `-A`.
+                let mut args = vec![OsString::from("-vet")];
+                if line_numbers {
+                    args.push(OsString::from("-n"));
+                }
+                args.extend(files.iter().map(|file| file.as_os_str().to_owned()));
+                return core::runner::run_passthrough("cat", &args, cli.verbose);
+            }
+
             let mut had_error = false;
             let mut stdin_seen = false;
             for file in &files {
@@ -3045,6 +3059,20 @@ mod tests {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion
             )),
             Ok(_) => panic!("Expected parse error for unknown subcommand"),
+        }
+    }
+
+    #[test]
+    fn test_try_parse_read_show_all_flag() {
+        let cli = Cli::try_parse_from(["rtk", "read", "-A", "example.py"]).unwrap();
+        match cli.command {
+            Commands::Read {
+                files, show_all, ..
+            } => {
+                assert!(show_all);
+                assert_eq!(files, vec![PathBuf::from("example.py")]);
+            }
+            _ => panic!("Expected Read command"),
         }
     }
 
