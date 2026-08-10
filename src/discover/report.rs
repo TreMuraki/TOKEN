@@ -98,11 +98,22 @@ pub struct DiscoverReport {
     pub sessions_scanned: usize,
     pub total_commands: usize,
     pub already_rtk: usize,
+    /// Subset of `already_rtk` that came from the current-state heuristic fallback
+    /// rather than a measured `hook_decisions` log entry — i.e. history that
+    /// predates hook-decision logging (or isn't Claude Code).
+    pub already_rtk_estimated: usize,
+    /// Date (`YYYY-MM-DD`) the earliest `hook_decisions` log entry was recorded, if
+    /// any exist. `None` means no measured data at all — every coverage number in
+    /// this report is an estimate.
+    pub measured_since: Option<String>,
     pub since_days: u64,
     pub supported: Vec<SupportedEntry>,
     pub unsupported: Vec<UnsupportedEntry>,
     pub parse_errors: usize,
     pub rtk_disabled_count: usize,
+    /// Subset of `rtk_disabled_count` from the estimate fallback rather than a
+    /// measured `hook_decisions` log entry — same caveat as `already_rtk_estimated`.
+    pub rtk_disabled_estimated: usize,
     pub rtk_disabled_examples: Vec<String>,
     pub agent_status: AgentIntegrationStatus,
 }
@@ -140,6 +151,18 @@ pub fn format_text(report: &DiscoverReport, limit: usize, verbose: bool) -> Stri
             0.0
         }
     ));
+    if report.already_rtk_estimated > 0 {
+        match &report.measured_since {
+            Some(date) => out.push_str(&format!(
+                "  includes ~{} estimated from current hook/config state (measured hook-decision logging began {date}; older history is estimated and may not reflect what was actually installed at the time)\n",
+                report.already_rtk_estimated
+            )),
+            None => out.push_str(&format!(
+                "  all {} estimated from current hook/config state -- no hook-decision log yet, coverage may not reflect historical reality\n",
+                report.already_rtk_estimated
+            )),
+        }
+    }
 
     if report.supported.is_empty() && report.unsupported.is_empty() {
         out.push_str("\nNo missed savings found. RTK usage looks good!\n");
@@ -213,6 +236,12 @@ pub fn format_text(report: &DiscoverReport, limit: usize, verbose: bool) -> Stri
         if !report.rtk_disabled_examples.is_empty() {
             out.push_str(&format!("  {}\n", report.rtk_disabled_examples.join(", ")));
         }
+        if report.rtk_disabled_estimated > 0 {
+            out.push_str(&format!(
+                "  includes ~{} estimated from current hook/config state\n",
+                report.rtk_disabled_estimated
+            ));
+        }
         out.push_str("-> Remove RTK_DISABLED=1 to recover token savings\n");
     }
 
@@ -279,14 +308,84 @@ mod tests {
             sessions_scanned: 1,
             total_commands,
             already_rtk,
+            already_rtk_estimated: 0,
+            measured_since: None,
             since_days: 30,
             supported: vec![],
             unsupported: vec![],
             parse_errors: 0,
             rtk_disabled_count: 0,
+            rtk_disabled_estimated: 0,
             rtk_disabled_examples: vec![],
             agent_status: AgentIntegrationStatus::default(),
         }
+    }
+
+    #[test]
+    fn test_format_text_omits_estimate_caveat_when_fully_measured() {
+        let report = make_report(100, 10);
+        let output = format_text(&report, 10, false);
+        assert!(!output.contains("estimated from current hook/config state"));
+    }
+
+    #[test]
+    fn test_format_text_shows_estimate_caveat_with_measured_boundary() {
+        let mut report = make_report(100, 10);
+        report.already_rtk_estimated = 4;
+        report.measured_since = Some("2026-07-20".to_string());
+
+        let output = format_text(&report, 10, false);
+        assert!(output.contains("includes ~4 estimated from current hook/config state"));
+        assert!(output.contains("measured hook-decision logging began 2026-07-20"));
+    }
+
+    #[test]
+    fn test_format_text_shows_fully_estimated_caveat_when_no_log_yet() {
+        let mut report = make_report(100, 10);
+        report.already_rtk_estimated = 10;
+        report.measured_since = None;
+
+        let output = format_text(&report, 10, false);
+        assert!(output.contains("all 10 estimated from current hook/config state"));
+        assert!(output.contains("no hook-decision log yet"));
+    }
+
+    fn dummy_supported_entry() -> SupportedEntry {
+        SupportedEntry {
+            command: "git status".to_string(),
+            count: 1,
+            rtk_equivalent: "rtk git",
+            category: "Git",
+            estimated_savings_tokens: 10,
+            estimated_savings_pct: 50.0,
+            rtk_status: RtkStatus::Existing,
+        }
+    }
+
+    #[test]
+    fn test_format_text_shows_rtk_disabled_estimate_caveat() {
+        // The RTK_DISABLED block only renders past the "no missed savings" early
+        // return, so this needs at least one supported entry to reach it.
+        let mut report = make_report(100, 10);
+        report.supported = vec![dummy_supported_entry()];
+        report.rtk_disabled_count = 3;
+        report.rtk_disabled_estimated = 2;
+
+        let output = format_text(&report, 10, false);
+        assert!(output.contains("RTK_DISABLED BYPASS -- 3 commands"));
+        assert!(output.contains("includes ~2 estimated from current hook/config state"));
+    }
+
+    #[test]
+    fn test_format_text_omits_rtk_disabled_estimate_caveat_when_fully_measured() {
+        let mut report = make_report(100, 10);
+        report.supported = vec![dummy_supported_entry()];
+        report.rtk_disabled_count = 3;
+        report.rtk_disabled_estimated = 0;
+
+        let output = format_text(&report, 10, false);
+        assert!(output.contains("RTK_DISABLED BYPASS -- 3 commands"));
+        assert!(!output.contains("includes ~0 estimated"));
     }
 
     // B6 regression: integer division truncated small percentages to 0%.
