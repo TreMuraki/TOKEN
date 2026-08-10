@@ -40,7 +40,22 @@ fn render_file_diff(file1: &Path, file2: &Path, content1: &str, content2: &str) 
     let diff = compute_diff(&lines1, &lines2);
 
     if diff.changes.is_empty() {
-        return ("[ok] Files are identical\n".to_string(), 0);
+        // An empty line-diff does NOT prove the files are byte-identical:
+        // `str::lines()` strips `\r` and drops a trailing newline, so CRLF-vs-LF
+        // and trailing-newline-only differences leave no line-level change.
+        // Claiming "identical" for byte-different files is a false-equal result
+        // that defeats `rtk diff` used to verify equality (issue #3469). Report
+        // identical only when the bytes truly match; otherwise surface the
+        // whitespace/line-ending difference and exit 1 per the diff convention.
+        if content1 == content2 {
+            return ("[ok] Files are identical\n".to_string(), 0);
+        }
+        let msg = format!(
+            "{} → {}\n   files differ only in whitespace or line endings (no line-content change)\n",
+            file1.display(),
+            file2.display()
+        );
+        return (msg, 1);
     }
 
     let mut rtk = String::new();
@@ -364,6 +379,47 @@ mod tests {
     fn test_render_added_removed_exit_one() {
         let (out, code) = render_file_diff(Path::new("t1.txt"), Path::new("t2.txt"), "x\n", "y\n");
         assert!(out.contains("+1 added, -1 removed"));
+        assert_eq!(code, 1);
+    }
+
+    // --- byte-different but line-equal files must not be "identical" (issue #3469) ---
+
+    #[test]
+    fn test_render_crlf_vs_lf_not_identical() {
+        // CRLF vs LF: `str::lines()` strips the `\r`, so the line-diff is empty
+        // even though the files are not byte-identical. Reporting "identical"
+        // here is a false-equal result that defeats `rtk diff` used to verify
+        // equality — the byte check must catch it and exit 1.
+        let (out, code) = render_file_diff(
+            Path::new("a.txt"),
+            Path::new("b.txt"),
+            "alpha\nbeta\n",
+            "alpha\r\nbeta\r\n",
+        );
+        assert!(
+            !out.contains("identical"),
+            "CRLF-vs-LF difference reported as identical:\n{}",
+            out
+        );
+        assert!(
+            out.contains("whitespace or line endings"),
+            "expected the whitespace/line-ending message, got:\n{}",
+            out
+        );
+        assert_eq!(code, 1, "byte-different files must exit 1 (diff convention)");
+    }
+
+    #[test]
+    fn test_render_trailing_newline_not_identical() {
+        // "abc" vs "abc\n" differ only by the trailing newline, which
+        // `str::lines()` drops. Must not be reported identical (issue #3469).
+        let (out, code) =
+            render_file_diff(Path::new("a.txt"), Path::new("b.txt"), "abc", "abc\n");
+        assert!(
+            !out.contains("identical"),
+            "trailing-newline difference reported as identical:\n{}",
+            out
+        );
         assert_eq!(code, 1);
     }
 
